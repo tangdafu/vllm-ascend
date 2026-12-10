@@ -43,6 +43,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.attention.utils import (
     is_dcp_enabled,
     is_pcp_enabled,
@@ -306,27 +307,6 @@ def scatter_mxfp_pa_nz_kv_cache(
     )
 
 
-def fill_mxfp_v_scale_cache(value_scale: torch.Tensor, value_scale_cache: torch.Tensor) -> None:
-    """Broadcast V's static per-channel E8M0 scale over its whole paged cache.
-
-    ``value_scale`` is the checkpoint's flat ``(num_kv_heads * head_dim,)``
-    E8M0 byte vector, ``value_scale_cache`` the PA_NZ 6-D cache
-    ``[num_blocks, num_kv_heads, head_dim // 16, block_size // 64, 16, 2]``.
-    Reshaping the source to ``(num_kv_heads, head_dim // 16, 1, 16, 1)`` lines
-    its channel axis up with the cache's fragment split and lets the block,
-    token-group and even/odd axes broadcast. Head count and V head dim are
-    read from the cache so a model whose V head dim differs from Q/K's stays
-    correct. Fill the whole cache at allocation, then refill only newly
-    assigned physical pages before attention. Hybrid Mamba groups can
-    overwrite these bytes while they own a page; static checkpoint scales
-    do not imply a permanent value in shared backing storage.
-    """
-    num_kv_heads = value_scale_cache.shape[1]
-    v_dim_frags = value_scale_cache.shape[2]
-    v_dim_frag_size = value_scale_cache.shape[4]
-    value_scale_cache.copy_(value_scale.view(num_kv_heads, v_dim_frags, 1, v_dim_frag_size, 1))
-
-
 def mxfp_k_scale_slot_index(
     slot_mapping: torch.Tensor,
     block_size: int,
@@ -497,6 +477,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     quant_scale_p, an extra layout_q_descale, and no pa_block_size. The
     metadata op takes no v_descale (removed from the delivered signature).
     """
+
+    @staticmethod
+    def on_kv_cache_bound(layer) -> None:
+        MXFPVScale.bind(layer)
 
     # Installed via ``layer.impl.__class__`` assignment, which does not call
     # this subclass's constructor. Class-level defaults are therefore

@@ -23,3 +23,10 @@ def bind_kv_cache_to_layers(
             layer.bind_kv_cache(kv_cache)
         else:
             layer.kv_cache = kv_cache
+            # The materialized tuple is already in the backend's native layout.
+            # Let its owner initialize static metadata once the storage is bound.
+            on_bound = getattr(type(layer), "on_kv_cache_bound", None)
+            if on_bound is None:
+                on_bound = getattr(type(getattr(layer, "impl", None)), "on_kv_cache_bound", None)
+            if on_bound is not None:
+                on_bound(layer)

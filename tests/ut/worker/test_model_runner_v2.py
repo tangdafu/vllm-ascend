@@ -28,14 +28,15 @@ from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
-    fill_mxfp_v_scale_cache,
     mxfp_paged_cache_views,
     mxfp_v_scale_cache_shape,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale, bound_mxfp_v_scales, fill_mxfp_v_scale_cache
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -43,7 +44,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
-from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry
+from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
 
 
 def _make_runner(*args, **kwargs):
@@ -2300,10 +2301,10 @@ def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
 
 
 def _c8_mxfp_layer(num_kv_heads: int = 2, v_dim: int = 64):
-    return SimpleNamespace(
-        v_cache_scale=torch.arange(num_kv_heads * v_dim, dtype=torch.int32).remainder(251).to(torch.uint8),
-        impl=object.__new__(AscendC8MXFPAttentionBackendImpl),
-    )
+    layer = torch.nn.Module()
+    layer.v_cache_scale = torch.arange(num_kv_heads * v_dim, dtype=torch.int32).remainder(251).to(torch.uint8)
+    layer.impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+    return layer
 
 
 def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2):
@@ -2316,11 +2317,11 @@ def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2)
     layer = _c8_mxfp_layer(heads, v_dim)
     layer.kv_cache = views
     runner = _c8_mxfp_runner({"attn": layer}, num_blocks=num_pages)
-    runner._fill_c8_mxfp_v_scale_caches()
+    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
     return raw, views, layer, runner, pitch
 
 
-def test_fill_c8_mxfp_v_scale_caches_registers_only_page_owners():
+def test_binding_c8_v_scales_initializes_only_page_owners():
     backing = torch.zeros((2, *mxfp_v_scale_cache_shape(2, 128, 2, 64)), dtype=torch.uint8)
     first, second, alias = (_c8_mxfp_layer() for _ in range(3))
     first.kv_cache = (None, None, None, backing[0])
@@ -2331,28 +2332,24 @@ def test_fill_c8_mxfp_v_scale_caches_registers_only_page_owners():
     alias.v_cache_scale.fill_(42)
     runner = _c8_mxfp_runner({"first": first, "alias": alias, "second": second})
 
-    runner._fill_c8_mxfp_v_scale_caches()
+    layers = runner.compilation_config.static_forward_context
+    bind_kv_cache_to_layers({name: layer.kv_cache for name, layer in layers.items()}, layers)
 
-    entries = runner._c8_mxfp_v_scale_caches
+    entries = bound_mxfp_v_scales(layers.values())
     for entry, layer in zip(entries, (first, second), strict=True):
-        assert isinstance(entry, C8VScaleCacheEntry)
+        assert isinstance(entry, MXFPVScale)
         assert entry.value_scale is layer.v_cache_scale
         assert entry.value_scale_cache is layer.kv_cache[3]
-        assert entry.kernel_blocks_per_page == 1
         assert entry.value_scale_cpu.device.type == "cpu"
         assert torch.equal(entry.value_scale_cpu, layer.v_cache_scale)
         assert torch.equal(entry.value_scale_cache[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
     assert not hasattr(runner, "kv_block_zeroer")
 
 
-def test_fill_c8_mxfp_v_scale_caches_skips_non_c8_layers():
-    layer = SimpleNamespace(impl=object(), kv_cache=(MagicMock(), MagicMock()))
-    runner = _c8_mxfp_runner({"plain": layer})
-
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    assert runner._c8_mxfp_v_scale_caches == []
-    assert not hasattr(runner, "kv_block_zeroer")
+def test_binding_plain_cache_skips_scale_setup():
+    layer = SimpleNamespace(impl=object())
+    bind_kv_cache_to_layers({"plain": (MagicMock(), MagicMock())}, {"plain": layer})
+    assert list(bound_mxfp_v_scales([layer])) == []
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
@@ -2366,19 +2363,9 @@ def test_restore_c8_mxfp_v_scale_caches_refills_all_pages(ratio, k_dim, v_dim):
     )
     fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3])
 
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
 
     assert torch.equal(raw, expected)
-
-
-def test_restore_c8_mxfp_v_scale_caches_is_noop_without_c8_layers():
-    layer = SimpleNamespace(impl=object(), kv_cache=(MagicMock(), MagicMock()))
-    runner = _c8_mxfp_runner({"plain": layer})
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    runner.restore_c8_mxfp_v_scale_caches()
-
-    assert runner._c8_mxfp_v_scale_caches == []
 
 
 def test_restore_c8_mxfp_v_scale_caches_survives_discarded_or_unmapped_weight_scale():
@@ -2388,21 +2375,20 @@ def test_restore_c8_mxfp_v_scale_caches_survives_discarded_or_unmapped_weight_sc
     expected_views = mxfp_paged_cache_views(expected[128:-128], 2, 2, 64, 64, 512, page_stride_bytes=pitch)
     fill_mxfp_v_scale_cache(layer.v_cache_scale.clone(), expected_views[3])
 
-    assert len(runner._c8_mxfp_v_scale_caches) == 1
-    cpu_copy = runner._c8_mxfp_v_scale_caches[0].value_scale_cpu
+    cpu_copy = layer.mxfp_v_scale.value_scale_cpu
     assert cpu_copy.device.type == "cpu"
     assert cpu_copy.untyped_storage().data_ptr() != layer.v_cache_scale.untyped_storage().data_ptr()
 
     # Simulate discarded weight scale (level-2 sleep) and released KV pages.
     raw.zero_()
     layer.v_cache_scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
     # Simulate unmapped weight storage (partial KV wake while weights stay asleep).
     raw.zero_()
     layer.v_cache_scale.untyped_storage().resize_(0)
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
 
@@ -2411,7 +2397,7 @@ def test_refresh_c8_mxfp_v_scale_cpu_copies_updates_nonzero_and_preserves_on_zer
     updated_scale = ((torch.arange(layer.v_cache_scale.numel(), dtype=torch.int32) + 17) % 250 + 1).to(torch.uint8)
     layer.v_cache_scale.copy_(updated_scale)
 
-    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    layer.mxfp_v_scale.refresh(kv_resident=False)
 
     expected = torch.zeros_like(raw)
     expected_views = mxfp_paged_cache_views(expected[128:-128], 2, 2, 64, 64, 512, page_stride_bytes=pitch)
@@ -2421,16 +2407,22 @@ def test_refresh_c8_mxfp_v_scale_cpu_copies_updates_nonzero_and_preserves_on_zer
     # later zeroed, restore_c8_mxfp_v_scale_caches publishes the refreshed scales.
     raw.zero_()
     layer.v_cache_scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
     # A subsequent refresh while the live tensor is still all-zero (e.g. a
     # level-2 discarded page untouched by a partial update) must keep the
     # previous valid CPU snapshot instead of overwriting it with zeros.
-    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    layer.mxfp_v_scale.refresh(kv_resident=False)
     raw.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
+
+
+def _c8_zeroer(layers, delegate):
+    zeroer = AscendV2KVBlockZeroer(torch.device("cpu"), [], [], layers, num_blocks=2)
+    zeroer._zeroers = [delegate]
+    return zeroer
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 4])
@@ -2450,14 +2442,10 @@ def test_zero_block_ids_restores_reassigned_page_v_scales(ratio, k_dim, v_dim):
     delegate = MagicMock()
     delegate.zero_block_ids.side_effect = lambda ids: events.append("zero")
 
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    runner.kv_block_zeroer = _c8_zeroer(runner.compilation_config.static_forward_context, delegate)
     runner.kv_block_zeroer.zero_block_ids([1])
 
     assert events == ["zero"]
-    # The refill is one indexed copy per entry; the per-block fill callback
-    # is no longer invoked.
-    fill.assert_not_called()
     assert torch.equal(raw, expected)
 
 
@@ -2475,8 +2463,7 @@ def test_zero_block_ids_refills_whole_blocks_vectorized(ratio, block_ids):
         fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3][block_id * ratio : (block_id + 1) * ratio])
 
     delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    runner.kv_block_zeroer = _c8_zeroer(runner.compilation_config.static_forward_context, delegate)
     runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_called_once_with(block_ids)
@@ -2491,7 +2478,6 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
     raws, pitches = [raw1, raw2], [pitch1, pitch2]
     for raw, pitch in zip(raws, pitches):
         raw[128:-128].fill_(73)
-    entries = runner1._c8_mxfp_v_scale_caches + runner2._c8_mxfp_v_scale_caches
     expecteds = []
     for layer, raw, pitch in zip([layer1, layer2], raws, pitches):
         expected = raw.clone()
@@ -2502,8 +2488,7 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
         expecteds.append(expected)
 
     delegate = MagicMock()
-    fill = MagicMock()
-    zeroer = C8KVBlockZeroer(delegate, entries, fill)
+    zeroer = _c8_zeroer({"first": layer1, "second": layer2}, delegate)
     zeroer.zero_block_ids([0, 1])
 
     for raw, expected in zip(raws, expecteds):
@@ -2513,13 +2498,11 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
 def test_zero_block_ids_with_empty_ids_is_noop():
     _, _, _, runner, _ = _c8_packet(ratio=1)
     delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    runner.kv_block_zeroer = _c8_zeroer(runner.compilation_config.static_forward_context, delegate)
 
     runner.kv_block_zeroer.zero_block_ids([])
 
     delegate.zero_block_ids.assert_not_called()
-    fill.assert_not_called()
 
 
 @pytest.mark.parametrize(("block_ids", "bad_id"), [([-1], -1), ([2], 2), ([0, 2], 2)])
@@ -2527,49 +2510,31 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     raw, _, _, runner, _ = _c8_packet(ratio=1)
     before = raw.clone()
     delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    runner.kv_block_zeroer = _c8_zeroer(runner.compilation_config.static_forward_context, delegate)
 
-    entry = runner._c8_mxfp_v_scale_caches[0]
-    num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
-    with pytest.raises(IndexError, match=f"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
+    num_blocks = runner.kv_cache_config.num_blocks
+    with pytest.raises(IndexError, match=rf"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()
-    fill.assert_not_called()
     assert torch.equal(raw, before)
 
 
 def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
-    import vllm_ascend.worker.v2.model_runner as model_runner_mod
-
     _, views, layer, runner, _ = _c8_packet(ratio=1)
     dense = views[3]
     dedicated = torch.zeros_like(dense)
 
-    class QSA:
-        def get_mxfp_v_scale_cache_entry(self):
-            return layer.v_cache_scale, dedicated, None
+    class DedicatedScale(MXFPVScale):
+        shared_pages = False
 
-    runner.compilation_config.static_forward_context["qsa"] = QSA()
-    runner._fill_c8_mxfp_v_scale_caches()
+    owner = torch.nn.Module()
+    owner.v_cache_scale = layer.v_cache_scale
+    owner.kv_cache = (None, None, None, dedicated)
+    DedicatedScale.bind(owner)
     assert torch.equal(dedicated, dense)
-    dedicated.fill_(37)  # Only page reuse must leave dedicated scales untouched.
-    assert len(runner._c8_mxfp_v_scale_caches) == 2
-    runner.device = torch.device("cpu")
-    runner.attn_groups = []
-    runner.kernel_block_sizes = [512]
-    runner.cache_config = runner.vllm_config.cache_config
-
-    with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
-        runner._init_kv_zero_meta()
-
-    cls.assert_called_once()
-    kwargs = cls.call_args.kwargs
-    assert kwargs["cache_dtype"] == "mxfp8"
-    assert kwargs["kernel_block_sizes"] == [512]
-    assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
-    assert runner.kv_block_zeroer.delegate is cls.return_value
+    dedicated.fill_(37)
+    runner.kv_block_zeroer = _c8_zeroer({"dense": layer, "dedicated": owner}, MagicMock())
     expected = dense[1].clone()
     dense.zero_()
     runner.kv_block_zeroer.zero_block_ids([1])
@@ -2595,7 +2560,6 @@ def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
 
     generic_cls.assert_called_once()
     assert runner.kv_block_zeroer is generic_cls.return_value
-    assert not isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
 
 
 def test_init_kv_zero_meta_excludes_only_registered_topk_components():
@@ -2620,20 +2584,24 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 
 
-def test_shutdown_releases_c8_views_and_unwraps_zeroer():
-    _, _, _, runner, _ = _c8_packet(ratio=1)
-    runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
-    entries = runner._c8_mxfp_v_scale_caches
-    wrapper_entries = list(entries)
-    delegate = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, wrapper_entries, fill_mxfp_v_scale_cache)
+def test_c8_scale_state_releases_pages_on_rebind_and_detach():
+    from weakref import ref
 
-    with patch.object(GPUModelRunner, "shutdown") as parent:
-        runner.shutdown()
-
-    parent.assert_called_once_with()
-    assert entries == [] and wrapper_entries == []
-    assert runner.kv_block_zeroer is delegate
+    layer = _c8_mxfp_layer()
+    first = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
+    second = torch.empty_like(first)
+    bind_kv_cache_to_layers({"attn": (None, None, None, first)}, {"attn": layer})
+    zeroer = _c8_zeroer({"attn": layer}, MagicMock())
+    old_pages = ref(first)
+    del first
+    bind_kv_cache_to_layers({"attn": (None, None, None, second)}, {"attn": layer})
+    assert old_pages() is None
+    assert torch.equal(second[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
+    new_pages = ref(second)
+    del second
+    layer.kv_cache = []
+    assert new_pages() is None
+    assert zeroer._scale_pages.layouts
 
 
 @pytest.mark.parametrize("failure", [None, "parent", "unsynchronized", "synchronized"])

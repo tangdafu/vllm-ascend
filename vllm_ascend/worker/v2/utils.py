@@ -1,6 +1,6 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -10,6 +10,7 @@ from vllm.logger import logger
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.compilation.acl_graph import (
     get_draft_graph_params,
     get_graph_params,
@@ -49,6 +50,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         self._meta = None
         runner_only_attn_layers = runner_only_attn_layers or set()
         excluded_cache_components = excluded_cache_components or set()
+        self._scale_pages = MXFPScalePages(static_forward_context.values(), num_blocks)
         groups = list(attn_groups_iter)
         # The 4th component of an mxfp8 tuple is the static checkpoint V
         # scale: clearing a recycled block must preserve it.
@@ -107,90 +109,17 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
             )
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
+        if not block_ids:
+            return
+        if self._scale_pages.layouts:
+            self._scale_pages.validate(block_ids)
         for zeroer in self._zeroers:
             zeroer.zero_block_ids(block_ids)
+        self._scale_pages.refill(block_ids)
 
     def warmup(self, num_kv_blocks: int) -> None:
         for zeroer in self._zeroers:
             zeroer.warmup(num_kv_blocks)
-
-
-# TODO(vllm-project/vllm-ascend#24634): Remove this entry and the surrounding
-# C8 V-scale refill/zeroer workarounds once quant_flash_attn supports passing
-# static per-channel layer.v_cache_scale directly instead of reading it from
-# paged 6-D kv_cache[3] blocks.
-@dataclass(slots=True)
-class C8VScaleCacheEntry:
-    """Per-layer C8_MXFP static V-scale source, paged cache view, and host copy."""
-
-    value_scale: torch.Tensor
-    value_scale_cache: torch.Tensor
-    kernel_blocks_per_page: int
-    value_scale_cpu: torch.Tensor
-    refresh_scale: Callable[[bool], None] | None = None
-    refill_on_reuse: bool = True
-
-
-class C8KVBlockZeroer:
-    """Zero recycled blocks via a delegate, then restore static C8 V scales.
-
-    A decorator around any KVBlockZeroer (or None): the delegate clears the
-    dynamic components, this class restores the checkpoint V-scale constants
-    that hybrid page reuse may have overwritten. Composition instead of
-    inheritance keeps the delegate swappable (re-wrapped on reinitialization,
-    unwrapped on shutdown) and optional (restore-only when no zeroer exists).
-    """
-
-    def __init__(self, delegate: Any, entries: list[C8VScaleCacheEntry], fill: Callable) -> None:
-        self.delegate = delegate
-        self.entries = entries
-        self.fill = fill
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.delegate, name)
-
-    def warmup(self, num_kv_blocks: int) -> None:
-        # The upstream warmup path forwards to the delegate when present.
-        warmup = getattr(self.delegate, "warmup", None)
-        if warmup is not None:
-            warmup(num_kv_blocks)
-
-    def zero_block_ids(self, block_ids: list[int]) -> None:
-        if not block_ids:
-            return
-        # Validate the whole batch before any device write: one range check replaces the
-        # per-block Python loop, but the error still names the offending id and the limit.
-        lo, hi = min(block_ids), max(block_ids)
-        for entry in self.entries:
-            num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
-            if lo < 0 or hi >= num_blocks:
-                bad = lo if lo < 0 else hi
-                raise IndexError(f"C8 physical block ID out of range: {bad} (num_blocks={num_blocks})")
-        if self.delegate is not None:
-            self.delegate.zero_block_ids(block_ids)
-        # Restore every page of the batch with one indexed copy per cache entry (the same
-        # broadcast-assignment form kv_connector._restore uses) instead of a Python fill()
-        # per block, where each call costs a slice + view construction + copy_ launch.
-        ids = None
-        ids_device = None
-        for entry in self.entries:
-            ratio = entry.kernel_blocks_per_page
-            if ids is None or ids_device != entry.value_scale_cache.device:
-                ids = torch.tensor(block_ids, dtype=torch.long, device=entry.value_scale_cache.device)
-                ids_device = entry.value_scale_cache.device
-            if ratio == 1:
-                page_indices = ids
-            else:
-                # [b0*ratio .. b0*ratio+ratio-1, b1*ratio ..] : one flat, duplicate-free page list
-                page_indices = (
-                    (ids * ratio).unsqueeze(1) + torch.arange(ratio, device=ids.device).view(1, -1)
-                ).flatten()
-            value_scale = entry.value_scale
-            value_scale_cache = entry.value_scale_cache
-            source = value_scale.view(
-                1, value_scale_cache.shape[1], value_scale_cache.shape[2], 1, value_scale_cache.shape[4], 1
-            )
-            value_scale_cache[page_indices] = source.expand(page_indices.numel(), *value_scale_cache.shape[1:])
 
 
 if TYPE_CHECKING:

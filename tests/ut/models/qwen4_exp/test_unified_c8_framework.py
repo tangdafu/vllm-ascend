@@ -204,7 +204,6 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
 @pytest.mark.parametrize("hnd", [False, True])
 def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
     owner, _ = _make_qsa(monkeypatch, heads=2)
@@ -224,17 +223,13 @@ def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
     expected = packed(channels)
     context = {"gbsa": owner}
     bind_kv_cache_to_layers({"gbsa": (key, key, torch.empty(1), cache)}, context)
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
-    runner.compilation_config = SimpleNamespace(static_forward_context=context)
-    runner._fill_c8_mxfp_v_scale_caches()
     assert torch.equal(cache, expected)
-    assert not runner._c8_mxfp_v_scale_caches[0].refill_on_reuse
+    assert not owner.mxfp_v_scale.shared_pages
     reciprocal = owner.v_cache_scale_reciprocal
     before = reciprocal.clone()
     scale.add_(1)
     scale[0] = 0
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=True)
+    owner.mxfp_v_scale.refresh(kv_resident=True)
     assert reciprocal.data_ptr() == owner.v_cache_scale_reciprocal.data_ptr()
     assert reciprocal[0] == 1 and torch.equal(reciprocal[1:], before[1:] / 2)
     updated = channels + 1
@@ -244,18 +239,18 @@ def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
     # A weights-only wake must defer page writes until the KV pool is mapped.
     cache.zero_()
     scale.zero_()
-    runner.restore_c8_mxfp_scale_weights()
+    owner.mxfp_v_scale.restore_weights()
     assert torch.equal(scale, updated)
     # An explicitly loaded all-zero calibration is valid, unlike discarded memory.
     scale.zero_()
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=False)
+    owner.mxfp_v_scale.refresh(kv_resident=False)
     assert torch.all(reciprocal == 1)
     scale.copy_(channels)
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=False)
+    owner.mxfp_v_scale.refresh(kv_resident=False)
     assert torch.equal(reciprocal, before)
     assert torch.count_nonzero(cache) == 0
     scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    owner.mxfp_v_scale.restore_cache()
     assert torch.equal(cache, expected)
 
 

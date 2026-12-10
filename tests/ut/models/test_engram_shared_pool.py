@@ -605,7 +605,7 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
     assert isinstance(runner_class, ast.ClassDef)
     runner_class.body = [shutdown]
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
-    ns = dict(Parent=Parent, C8KVBlockZeroer=type("C8KVBlockZeroer", (), {}))
+    ns = dict(Parent=Parent)
     exec(compile(tree, str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.ascend_config = types.SimpleNamespace(
@@ -786,7 +786,7 @@ def test_v2_shutdown_finds_shared_embedding_inside_vl_wrapper(pool_module, owner
     assert isinstance(runner_class, ast.ClassDef)
     runner_class.body = [shutdown]
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
-    ns = dict(Parent=Parent, C8KVBlockZeroer=type("C8KVBlockZeroer", (), {}))
+    ns = dict(Parent=Parent)
     exec(compile(tree, str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.ascend_config = types.SimpleNamespace(

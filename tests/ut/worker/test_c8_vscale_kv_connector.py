@@ -10,9 +10,10 @@ import torch
 
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
-    fill_mxfp_v_scale_cache,
     mxfp_paged_cache_views,
 )
+from vllm_ascend.attention.mxfp_v_scale import fill_mxfp_v_scale_cache
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -25,7 +26,9 @@ def _packet(ratio: int = 3):
     views = mxfp_paged_cache_views(raw[128:-128], num_blocks * ratio, heads, dim, dim, block, page_stride_bytes=pitch)
     scale = torch.arange(heads * dim, dtype=torch.int32).remainder(251).to(torch.uint8)
     impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
-    layer = SimpleNamespace(impl=impl, kv_cache=views, v_cache_scale=scale)
+    layer = torch.nn.Module()
+    layer.impl = impl
+    layer.v_cache_scale = scale
     runner = NPUModelRunner.__new__(NPUModelRunner)
     group = SimpleNamespace(layer_names=["attn"])
     runner.kv_cache_config = SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=[group])
@@ -33,7 +36,7 @@ def _packet(ratio: int = 3):
     runner.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="mxfp8"), compilation_config=runner.compilation_config
     )
-    runner._fill_c8_mxfp_v_scale_caches()
+    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
     runner.kv_connector = C8VScaleKVConnector(
         MagicMock(), runner.kv_cache_config, runner.compilation_config.static_forward_context
     )
@@ -108,6 +111,24 @@ def test_pull_restores_only_admitted_nonzeroed_group_page(ratio, sync):
 
     connector._restore(_output(([1],), ([0],), zeroed=[0], sync=sync))
     assert torch.equal(raw, expected)
+
+
+def test_pull_refills_shared_pages_with_owner_calibration():
+    _, views, scale, runner, _ = _packet(ratio=1)
+    layers = runner.compilation_config.static_forward_context
+    alias = torch.nn.Module()
+    alias.impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+    alias.v_cache_scale = torch.full_like(scale, 42)
+    alias.kv_sharing_target_layer_name = "attn"
+    layers["alias"] = alias
+    bind_kv_cache_to_layers({"alias": views}, layers)
+    runner.kv_cache_config.kv_cache_groups[0].layer_names.append("alias")
+    connector = C8VScaleKVConnector(MagicMock(), runner.kv_cache_config, layers)
+
+    expected = views[3][1].clone()
+    views[3][1].zero_()
+    connector.pre_forward(_output(([1],)))
+    assert torch.equal(views[3][1], expected)
 
 
 def test_connector_restores_after_delegate():
